@@ -1,1046 +1,580 @@
+# EGX DAILY CANDLE COLLECTOR — Investing.com primary source
+# Standalone Streamlit utility. No DataCedar dependency/API key required.
+# Investing.com does not publish an official public API; this utility uses its
+# public historical-data endpoint and page metadata. Availability can change.
 
-# -*- coding: utf-8 -*-
-"""
-EGX INVESTING DAILY CANDLES PRO
-Independent Investing.com historical candles downloader.
-No API key. No dependency on EGX AI PRO MAX.
-"""
-
-import os
-import re
-import csv
+import io
 import json
+import re
 import time
-import random
-import logging
-import threading
-from datetime import datetime, date, timedelta
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.parse import quote, urljoin
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
-import requests
 import pandas as pd
-from bs4 import BeautifulSoup
+import requests
+import streamlit as st
 
+st.set_page_config(page_title="EGX Daily Candle Collector", page_icon="📈", layout="wide")
+st.title("📈 EGX DAILY CANDLE COLLECTOR")
+st.caption("جلب شموع الإغلاق اليومية لأسهم EGX من Investing.com — مع التحقق من التاريخ وعدم اختلاق البيانات.")
 
-# =====================================================
-# 1. SETTINGS
-# =====================================================
+# Exactly 201 unique symbols from the user's saved EGX universe file.
+DEFAULT_SYMBOLS = """COMI
+MFPC
+PHDC
+ORAS
+HDBK
+EFIH
+AMES
+INEG
+BTFH
+BIOC
+CLHO
+MBSC
+MTIE
+EGTS
+EGSA
+MHOT
+EGBE
+IFAP
+PRDC
+MIPH
+MPCI
+MOIN
+ISMQ
+AXPH
+PHTV
+CPCI
+NINH
+SPIN
+ENGC
+CNFN
+SVCE
+KABO
+OFH
+GSSC
+WCDF
+MFSC
+SAIB
+ACGC
+UEFM
+KZPC
+ADCI
+INFI
+ASCM
+ZEOT
+SMFR
+ETRS
+CIRA
+EDFM
+MILS
+GBCO
+SCTS
+HRHO
+TMGH
+FWRY
+SWDY
+ETEL
+AMOC
+HELI
+EAST
+EFID
+JUFO
+ABUK
+EMFD
+CCAP
+CICH
+OCDI
+ORHD
+MASR
+ADIB
+SAUD
+CIEB
+FAIT
+AFDI
+CANA
+EXPA
+ARCC
+AJWA
+MICH
+SUGR
+POUL
+DOMT
+ISMA
+UEGC
+FERC
+FAITA
+MAAL
+GGCC
+NDRL
+EFIC
+RTVC
+RUBX
+PRMH
+UNIP
+ICLE
+MEGM
+EASB
+APSW
+MOED
+KWIN
+RMDA
+OIH
+SPHT
+SDTI
+GTWL
+CFGH
+NAHO
+ACAMD
+CEFM
+ASPI
+SCFM
+CERA
+DEIN
+MBEG
+SIPC
+NHPS
+ROTO
+RAKT
+EEII
+CCRS
+AREH
+EPCO
+GRCA
+GIHD
+ELWA
+MMAT
+NEDA
+EPPK
+GMCI
+GPPL
+ADPC
+OBRI
+RREI
+RKAZ
+SEIG
+SNFC
+WKOL
+LUTS
+AIFI
+AMIA
+DTPP
+EALR
+EBSC
+EGREF
+EHDR
+ELNA
+EOSB
+FIRE
+FNAR
+ICID
+IDRE
+LCSW
+MOSC
+OLFI
+SKPC
+AMER
+TALM
+ALUM
+ORWE
+SPMD
+ZMID
+MENA
+DAPH
+RAYA
+EGAL
+MPRC
+AFMC
+NCCW
+SCEM
+ARAB
+GDWA
+ELEC
+IRON
+ATQA
+EGCH
+ALCN
+MPCO
+ELSH
+MEPA
+ODIN
+EGAS
+RACC
+PRCL
+BINV
+MCQE
+MOIL
+NIPH
+ISPH
+DSCW
+AALR
+UNIT
+PHAR
+TRTO
+CAED
+CSAG
+ICFC
+ELKA
+ATLC
+COSG
+AMPI
+COPR
+OCPH"""
 
-APP_NAME = "EGX INVESTING DAILY CANDLES PRO"
-
-ROOT = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(ROOT, "data")
-
-os.makedirs(DATA_DIR, exist_ok=True)
-
-STOCKS_FILE = os.path.join(ROOT, "stocks.txt")
-MAPPING_FILE = os.path.join(DATA_DIR, "investing_mapping.csv")
-
-ALL_FILE = os.path.join(DATA_DIR, "EGX_DAILY_CANDLES.csv")
-LATEST_FILE = os.path.join(DATA_DIR, "LATEST_CANDLES.csv")
-FAILED_FILE = os.path.join(DATA_DIR, "FAILED_STOCKS.csv")
-PROGRESS_FILE = os.path.join(DATA_DIR, "progress.json")
-LOG_FILE = os.path.join(DATA_DIR, "download.log")
-
-WORKERS = 2
-MAX_RETRIES = 3
-TIMEOUT = 30
-LOOKBACK_YEARS = 5
-
-AJAX_URL = (
-    "https://www.investing.com/instruments/HistoricalDataAjax"
-)
-
-SEARCH_URL = "https://www.investing.com/search/?q="
-
-LOCK = threading.Lock()
-
+ALIASES = {"GLAXO": "BIOC"}
+BASE = "https://www.investing.com"
+API_BASE = "https://api.investing.com/api/financialdata/historical/"
 HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    ),
-    "Accept": "text/html,application/xhtml+xml,*/*",
-    "Accept-Language": "en-US,en;q=0.9",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "domain-id": "www",
+    "Referer": BASE + "/",
     "X-Requested-With": "XMLHttpRequest",
-    "Origin": "https://www.investing.com",
 }
-
-
-# =====================================================
-# 2. LOGGING
-# =====================================================
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
-    handlers=[
-        logging.FileHandler(LOG_FILE, encoding="utf-8"),
-        logging.StreamHandler()
-    ]
-)
-
-log = logging.getLogger(APP_NAME)
-
-
-# =====================================================
-# 3. FILE INITIALIZATION
-# =====================================================
-
-def initialize_files():
-
-    if not os.path.exists(STOCKS_FILE):
-
-        with open(
-            STOCKS_FILE,
-            "w",
-            encoding="utf-8"
-        ) as f:
-
-            f.write(
-                "COMI\nCANA\nBIOC\nMFPC\n"
-                "PHDC\nORAS\nHDBK\nEFIH\n"
-            )
-
-    if not os.path.exists(MAPPING_FILE):
-
-        pd.DataFrame(
-            columns=[
-                "Ticker",
-                "Slug",
-                "Curr_ID",
-                "Header"
-            ]
-        ).to_csv(
-            MAPPING_FILE,
-            index=False,
-            encoding="utf-8-sig"
-        )
-
-
-def load_stocks():
-
-    with open(
-        STOCKS_FILE,
-        "r",
-        encoding="utf-8"
-    ) as f:
-
-        stocks = [
-            x.strip().upper()
-            for x in f
-            if x.strip() and not x.strip().startswith("#")
-        ]
-
-    return list(dict.fromkeys(stocks))
-
-
-def load_mapping():
-
-    if not os.path.exists(MAPPING_FILE):
-        return {}
-
-    try:
-
-        df = pd.read_csv(MAPPING_FILE).fillna("")
-
-        result = {}
-
-        for _, row in df.iterrows():
-
-            ticker = str(row["Ticker"]).strip().upper()
-
-            if ticker:
-
-                result[ticker] = {
-                    "slug": str(row["Slug"]).strip(),
-                    "curr_id": str(row["Curr_ID"]).strip(),
-                    "header": str(row["Header"]).strip()
-                }
-
-        return result
-
-    except Exception:
-
-        return {}
-
-
-def save_mapping(mapping):
-
-    rows = []
-
-    for ticker, item in mapping.items():
-
-        rows.append({
-            "Ticker": ticker,
-            "Slug": item.get("slug", ""),
-            "Curr_ID": item.get("curr_id", ""),
-            "Header": item.get("header", "")
-        })
-
-    pd.DataFrame(rows).to_csv(
-        MAPPING_FILE,
-        index=False,
-        encoding="utf-8-sig"
-    )
-
-
-# =====================================================
-# 4. PROGRESS
-# =====================================================
-
-def load_progress():
-
-    if not os.path.exists(PROGRESS_FILE):
-        return {}
-
-    try:
-
-        with open(
-            PROGRESS_FILE,
-            "r",
-            encoding="utf-8"
-        ) as f:
-
-            return json.load(f)
-
-    except Exception:
-
-        return {}
-
-
-def save_progress(progress):
-
-    with LOCK:
-
-        temp = PROGRESS_FILE + ".tmp"
-
-        with open(
-            temp,
-            "w",
-            encoding="utf-8"
-        ) as f:
-
-            json.dump(
-                progress,
-                f,
-                ensure_ascii=False,
-                indent=2
-            )
-
-        os.replace(temp, PROGRESS_FILE)
-
-
-# =====================================================
-# 5. HTTP SESSION
-# =====================================================
-
-def new_session():
-
-    session = requests.Session()
-
-    session.headers.update(HEADERS)
-
-    return session
-
-
-# =====================================================
-# 6. INVESTING SEARCH
-# =====================================================
-
-def discover_instrument(session, ticker):
-
-    """
-    Attempts to find the instrument page from Investing search.
-    Search results must be checked before relying on them.
-    """
-
-    url = SEARCH_URL + quote(ticker)
-
-    response = session.get(
-        url,
-        timeout=TIMEOUT
-    )
-
-    if response.status_code in (403, 429):
-        raise RuntimeError(
-            f"Investing search blocked: HTTP {response.status_code}"
-        )
-
-    response.raise_for_status()
-
-    soup = BeautifulSoup(
-        response.text,
-        "lxml"
-    )
-
-    candidates = []
-
-    for a in soup.find_all("a", href=True):
-
-        href = a["href"]
-
-        text = a.get_text(" ", strip=True).upper()
-
-        if "/equities/" not in href.lower():
-            continue
-
-        if "historical-data" in href.lower():
-            continue
-
-        if ticker in text:
-
-            candidates.insert(
-                0,
-                (href, text)
-            )
-
-        else:
-
-            candidates.append(
-                (href, text)
-            )
-
-    if not candidates:
-
-        raise RuntimeError(
-            "No matching equity page found in Investing search"
-        )
-
-    # Prefer exact ticker text, otherwise first candidate.
-    page_url, title = candidates[0]
-
-    page_url = urljoin(
-        "https://www.investing.com",
-        page_url
-    )
-
-    return page_url, title
-
-
-# =====================================================
-# 7. EXTRACT INSTRUMENT ID
-# =====================================================
-
-def extract_instrument_id(html):
-
-    patterns = [
-        r'pair_id\s*=\s*["\']?(\d+)',
-        r'"pairId"\s*:\s*["\']?(\d+)',
-        r'"pair_id"\s*:\s*["\']?(\d+)',
-        r'data-instrument-id=["\'](\d+)',
-        r'"instrumentId"\s*:\s*["\']?(\d+)',
-    ]
-
-    for pattern in patterns:
-
-        match = re.search(
-            pattern,
-            html,
-            re.IGNORECASE
-        )
-
-        if match:
-            return match.group(1)
-
+REQUIRED = ["date", "open", "high", "low", "close", "volume"]
+
+
+def normalize_symbol(value: str) -> str:
+    s = str(value).strip().upper()
+    for suffix in [".EGX", ".CA", ".EG"]:
+        if s.endswith(suffix):
+            s = s[:-len(suffix)]
+    s = "".join(ch for ch in s if ch.isalnum() or ch in "_-")
+    return ALIASES.get(s, s)
+
+
+def read_symbols(uploaded, pasted: str) -> List[str]:
+    vals: List[str] = []
+    if uploaded is not None:
+        try:
+            uploaded.seek(0)
+            if uploaded.name.lower().endswith(".csv"):
+                df = pd.read_csv(uploaded)
+                col = next((c for c in df.columns if str(c).strip().lower() in ["symbol", "ticker", "code", "الرمز"]), df.columns[0])
+                vals.extend(df[col].dropna().astype(str).tolist())
+            else:
+                vals.extend(uploaded.getvalue().decode("utf-8-sig").replace(",", "\n").splitlines())
+        except Exception as exc:
+            st.error(f"تعذر قراءة ملف الأسهم: {exc}")
+    vals.extend(pasted.replace(",", "\n").replace(";", "\n").splitlines())
+    out, seen = [], set()
+    for raw in vals:
+        sym = normalize_symbol(raw)
+        if sym and sym not in seen:
+            seen.add(sym)
+            out.append(sym)
+    return out
+
+
+def _walk_for_instrument_id(obj: Any, symbol: str) -> Optional[str]:
+    """Find an instrument ID only in an object explicitly matching the requested ticker."""
+    if isinstance(obj, dict):
+        sym = str(obj.get("symbol") or obj.get("ticker") or obj.get("pair_symbol") or "").upper()
+        if sym in {symbol, symbol + ".CA", symbol + ".EG"}:
+            for key in ("pairId", "pair_id", "instrument_id", "instrumentId", "id"):
+                val = obj.get(key)
+                if val is not None and str(val).isdigit():
+                    return str(val)
+        for value in obj.values():
+            found = _walk_for_instrument_id(value, symbol)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for value in obj:
+            found = _walk_for_instrument_id(value, symbol)
+            if found:
+                return found
     return None
 
 
-def resolve_stock(session, ticker, mapping):
-
-    existing = mapping.get(ticker, {})
-
-    curr_id = existing.get("curr_id", "")
-    slug = existing.get("slug", "")
-    header = existing.get("header", "")
-
-    if curr_id:
-
-        return {
-            "ticker": ticker,
-            "curr_id": curr_id,
-            "slug": slug,
-            "header": header or ticker + " Historical Data"
-        }
-
-    page_url, title = discover_instrument(
-        session,
-        ticker
-    )
-
-    response = session.get(
-        page_url,
-        timeout=TIMEOUT
-    )
-
-    response.raise_for_status()
-
-    curr_id = extract_instrument_id(
-        response.text
-    )
-
-    if not curr_id:
-
-        raise RuntimeError(
-            "Instrument ID not found in page HTML"
-        )
-
-    slug = page_url.rstrip("/").split("/")[-1]
-
-    header = (
-        title.strip()
-        if title.strip()
-        else ticker + " Historical Data"
-    )
-
-    mapping[ticker] = {
-        "slug": slug,
-        "curr_id": curr_id,
-        "header": header
-    }
-
-    save_mapping(mapping)
-
-    return {
-        "ticker": ticker,
-        "curr_id": curr_id,
-        "slug": slug,
-        "header": header
-    }
-
-
-# =====================================================
-# 8. NUMBER PARSING
-# =====================================================
-
-def parse_number(value):
-
-    if value is None:
-        return None
-
-    value = str(value).strip()
-
-    value = value.replace(",", "")
-    value = value.replace("−", "-")
-
-    value = re.sub(
-        r"[^0-9.+-]",
-        "",
-        value
-    )
-
-    try:
-        return float(value)
-
-    except Exception:
-        return None
-
-
-def parse_volume(value):
-
-    if value is None:
-        return None
-
-    value = str(value).strip().upper()
-
-    multiplier = 1
-
-    if value.endswith("K"):
-
-        multiplier = 1_000
-        value = value[:-1]
-
-    elif value.endswith("M"):
-
-        multiplier = 1_000_000
-        value = value[:-1]
-
-    elif value.endswith("B"):
-
-        multiplier = 1_000_000_000
-        value = value[:-1]
-
-    result = parse_number(value)
-
-    if result is None:
-        return None
-
-    return result * multiplier
-
-
-# =====================================================
-# 9. HISTORICAL AJAX REQUEST
-# =====================================================
-
-def fetch_history_chunk(
-    session,
-    instrument,
-    start_date,
-    end_date
-):
-
-    ticker = instrument["ticker"]
-
-    curr_id = instrument["curr_id"]
-
-    referer = (
-        "https://www.investing.com/equities/"
-        + instrument["slug"]
-    )
-
-    headers = {
-        "Referer": referer,
-        "X-Requested-With": "XMLHttpRequest",
-        "Accept": "text/html, */*",
-    }
-
-    payload = {
-
-        "curr_id": curr_id,
-
-        "smlID": str(
-            random.randint(1_000_000, 99_999_999)
-        ),
-
-        "header": instrument["header"],
-
-        "st_date": start_date.strftime("%m/%d/%Y"),
-
-        "end_date": end_date.strftime("%m/%d/%Y"),
-
-        "interval_sec": "Daily",
-
-        "sort_col": "date",
-
-        "sort_ord": "DESC",
-
-        "action": "historical_data"
-
-    }
-
-    response = session.post(
-        AJAX_URL,
-        data=payload,
-        headers=headers,
-        timeout=TIMEOUT
-    )
-
-    if response.status_code in (403, 429):
-
-        raise RuntimeError(
-            f"Historical request blocked: HTTP {response.status_code}"
-        )
-
-    response.raise_for_status()
-
-    try:
-
-        data = response.json()
-
-        html = data.get(
-            "html",
-            data.get("historyRows", "")
-        )
-
-    except Exception:
-
+@st.cache_data(ttl=86400, show_spinner=False)
+def resolve_investing_id(symbol: str) -> str:
+    """Resolve Investing.com instrument ID from its public search page metadata."""
+    session = requests.Session()
+    urls = [
+        f"{BASE}/search/?q={quote(symbol)}",
+        f"{BASE}/search/?q={quote(symbol + ' Egypt')}",
+    ]
+    for url in urls:
+        response = session.get(url, headers=HEADERS, timeout=25)
+        response.raise_for_status()
         html = response.text
-
-    if not html:
-
-        return []
-
-    soup = BeautifulSoup(
-        html,
-        "lxml"
-    )
-
-    table = soup.find(
-        "table",
-        id="curr_table"
-    )
-
-    if table is None:
-        table = soup.find("table")
-
-    if table is None:
-        return []
-
-    output = []
-
-    for tr in table.select("tbody tr"):
-
-        cells = tr.find_all("td")
-
-        if len(cells) < 6:
-            continue
-
-        values = []
-
-        for cell in cells:
-
-            raw = cell.get("data-real-value")
-
-            if raw is None:
-                raw = cell.get_text(" ", strip=True)
-
-            values.append(raw)
-
-        try:
-
-            # Investing often provides Unix timestamps in data-real-value.
-            raw_date = values[0]
-
-            if str(raw_date).isdigit():
-
-                timestamp = int(raw_date)
-
-                if timestamp > 10**11:
-                    timestamp = timestamp / 1000
-
-                candle_date = datetime.fromtimestamp(
-                    timestamp
-                ).date()
-
-            else:
-
-                candle_date = pd.to_datetime(
-                    raw_date,
-                    errors="coerce"
-                ).date()
-
-            row = {
-
-                "Ticker": ticker,
-
-                "Date": candle_date.isoformat(),
-
-                "Close": parse_number(values[1]),
-
-                "Open": parse_number(values[2]),
-
-                "High": parse_number(values[3]),
-
-                "Low": parse_number(values[4]),
-
-                "Volume": parse_volume(values[5]),
-
-                "Source": "Investing.com"
-
-            }
-
-            if validate_candle(row):
-                output.append(row)
-
-        except Exception:
-
-            continue
-
-    return output
-
-
-# =====================================================
-# 10. CANDLE VALIDATION
-# =====================================================
-
-def validate_candle(row):
-
-    try:
-
-        o = float(row["Open"])
-        h = float(row["High"])
-        l = float(row["Low"])
-        c = float(row["Close"])
-
-        if min(o, h, l, c) <= 0:
-            return False
-
-        if h < max(o, c, l):
-            return False
-
-        if l > min(o, c, h):
-            return False
-
-        volume = row.get("Volume")
-
-        if volume is not None and pd.notna(volume):
-
-            if float(volume) < 0:
-                return False
-
-        return True
-
-    except Exception:
-
-        return False
-
-
-# =====================================================
-# 11. DOWNLOAD ONE STOCK
-# =====================================================
-
-def download_stock(ticker, mapping):
-
-    try:
-
-        session = new_session()
-
-        instrument = resolve_stock(
-            session,
-            ticker,
-            mapping
-        )
-
-        end_date = date.today()
-
-        start_date = end_date - timedelta(
-            days=365 * LOOKBACK_YEARS
-        )
-
-        all_rows = []
-
-        # Divide the requested period into 12-month chunks.
-        chunk_end = end_date
-
-        while chunk_end >= start_date:
-
-            chunk_start = max(
-                start_date,
-                chunk_end - timedelta(days=364)
-            )
-
-            rows = fetch_history_chunk(
-                session,
-                instrument,
-                chunk_start,
-                chunk_end
-            )
-
-            all_rows.extend(rows)
-
-            chunk_end = chunk_start - timedelta(days=1)
-
-            time.sleep(
-                random.uniform(1.5, 3.0)
-            )
-
-        # Unique candle per ticker/date.
-        unique = {}
-
-        for row in all_rows:
-
-            unique[
-                (row["Ticker"], row["Date"])
-            ] = row
-
-        rows = list(unique.values())
-
-        rows.sort(
-            key=lambda x: x["Date"]
-        )
-
-        if not rows:
-
-            raise RuntimeError(
-                "No valid historical candles returned"
-            )
-
-        return {
-            "ticker": ticker,
-            "status": "success",
-            "rows": rows,
-            "error": ""
-        }
-
-    except Exception as exc:
-
-        return {
-            "ticker": ticker,
-            "status": "failed",
-            "rows": [],
-            "error": str(exc)
-        }
-
-
-# =====================================================
-# 12. SAVE DATA SAFELY
-# =====================================================
-
-def save_candles(rows):
-
-    if not rows:
-        return
-
-    new_df = pd.DataFrame(rows)
-
-    with LOCK:
-
-        if os.path.exists(ALL_FILE):
-
-            old_df = pd.read_csv(ALL_FILE)
-
-            new_df = pd.concat(
-                [old_df, new_df],
-                ignore_index=True
-            )
-
-        new_df["Date"] = pd.to_datetime(
-            new_df["Date"],
-            errors="coerce"
-        )
-
-        new_df = new_df.dropna(
-            subset=[
-                "Ticker",
-                "Date",
-                "Open",
-                "High",
-                "Low",
-                "Close"
-            ]
-        )
-
-        new_df = new_df.drop_duplicates(
-            subset=["Ticker", "Date"],
-            keep="last"
-        )
-
-        new_df = new_df.sort_values(
-            ["Ticker", "Date"]
-        )
-
-        new_df["Date"] = (
-            new_df["Date"].dt.strftime("%Y-%m-%d")
-        )
-
-        temp = ALL_FILE + ".tmp"
-
-        new_df.to_csv(
-            temp,
-            index=False,
-            encoding="utf-8-sig"
-        )
-
-        os.replace(temp, ALL_FILE)
-
-
-# =====================================================
-# 13. LATEST CANDLE EXPORT
-# =====================================================
-
-def export_latest():
-
-    if not os.path.exists(ALL_FILE):
-        return
-
-    df = pd.read_csv(ALL_FILE)
-
-    if df.empty:
-        return
-
-    df["Date"] = pd.to_datetime(
-        df["Date"],
-        errors="coerce"
-    )
-
-    latest = (
-        df.sort_values("Date")
-        .groupby("Ticker", as_index=False)
-        .tail(1)
-        .sort_values("Ticker")
-    )
-
-    latest["Date"] = (
-        latest["Date"].dt.strftime("%Y-%m-%d")
-    )
-
-    # This is the latest available candle, not a claim
-    # that every stock has today's completed session.
-    latest.to_csv(
-        LATEST_FILE,
-        index=False,
-        encoding="utf-8-sig"
-    )
-
-
-# =====================================================
-# 14. MAIN ENGINE
-# =====================================================
-
-def main():
-
-    initialize_files()
-
-    stocks = load_stocks()
-
-    mapping = load_mapping()
-
-    progress = load_progress()
-
-    log.info("=" * 55)
-
-    log.info(
-        "%s",
-        APP_NAME
-    )
-
-    log.info(
-        "Stocks loaded: %d",
-        len(stocks)
-    )
-
-    log.info(
-        "Workers: %d",
-        WORKERS
-    )
-
-    log.info("=" * 55)
-
-    if not stocks:
-
-        log.error("No stocks found in stocks.txt")
-
-        return
-
-    failures = []
-
-    success_count = 0
-
-    # Process all requested stocks.
-    with ThreadPoolExecutor(
-        max_workers=WORKERS
-    ) as executor:
-
-        futures = {
-
-            executor.submit(
-                download_stock,
-                ticker,
-                mapping
-            ): ticker
-
-            for ticker in stocks
-
-        }
-
-        for future in as_completed(futures):
-
-            ticker = futures[future]
-
+        # Prefer embedded JSON and require an exact symbol match.
+        for match in re.findall(r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>', html, re.S | re.I):
             try:
+                found = _walk_for_instrument_id(json.loads(match), symbol)
+                if found:
+                    return found
+            except Exception:
+                pass
+        # Some page versions embed serialized JSON without a NEXT_DATA script.
+        for pattern in [r'__NEXT_DATA__\s*=\s*({.*?})\s*;</script>', r'window\.__INITIAL_STATE__\s*=\s*({.*?});']:
+            for match in re.findall(pattern, html, re.S):
+                try:
+                    found = _walk_for_instrument_id(json.loads(match), symbol)
+                    if found:
+                        return found
+                except Exception:
+                    pass
+    raise RuntimeError(f"تعذر تحديد Investing instrument ID للرمز {symbol}. لم يتم تخمين رقم الأداة.")
 
-                result = future.result()
 
+def to_number(value: Any) -> Optional[float]:
+    if value is None or value == "" or value == "-":
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    s = str(value).strip().replace(",", "").replace(" ", "")
+    mult = 1.0
+    if s[-1:].upper() == "K":
+        mult, s = 1_000.0, s[:-1]
+    elif s[-1:].upper() == "M":
+        mult, s = 1_000_000.0, s[:-1]
+    elif s[-1:].upper() == "B":
+        mult, s = 1_000_000_000.0, s[:-1]
+    try:
+        return float(s) * mult
+    except Exception:
+        return None
+
+
+def normalize_investing_row(row: Dict[str, Any], symbol: str) -> Optional[Dict[str, Any]]:
+    aliases = {
+        "date": ["rowDate", "date", "datetime", "timestamp"],
+        "open": ["last_open", "open", "o"],
+        "high": ["last_max", "high", "h"],
+        "low": ["last_min", "low", "l"],
+        "close": ["last_close", "close", "price", "last", "c"],
+        "volume": ["volume", "vol", "v"],
+    }
+    lower = {str(k).lower(): v for k, v in row.items()}
+    out: Dict[str, Any] = {"symbol": symbol}
+    for dest, keys in aliases.items():
+        val = next((lower[k.lower()] for k in keys if k.lower() in lower and lower[k.lower()] is not None), None)
+        if val is None:
+            return None
+        out[dest] = val
+    try:
+        raw_date = out["date"]
+        if isinstance(raw_date, (int, float)) or str(raw_date).strip().isdigit():
+            n = int(float(raw_date))
+            unit = "ms" if n > 10**11 else "s"
+            dt = pd.to_datetime(n, unit=unit, utc=True, errors="coerce")
+        else:
+            dt = pd.to_datetime(raw_date, utc=True, errors="coerce", dayfirst=False)
+        if pd.isna(dt):
+            return None
+        out["date"] = dt.date().isoformat()
+        for col in ["open", "high", "low", "close", "volume"]:
+            out[col] = to_number(out[col])
+            if out[col] is None:
+                return None
+        if min(out[k] for k in ["open", "high", "low", "close"]) <= 0 or out["volume"] < 0:
+            return None
+        if out["high"] < max(out["open"], out["close"], out["low"]):
+            return None
+        if out["low"] > min(out["open"], out["close"], out["high"]):
+            return None
+        return out
+    except Exception:
+        return None
+
+
+def fetch_investing(symbol: str, instrument_id: Optional[str] = None, timeout: int = 30) -> Dict[str, Any]:
+    iid = str(instrument_id or resolve_investing_id(symbol))
+    end = date.today()
+    start = end - timedelta(days=18)
+    url = API_BASE + quote(iid, safe="")
+    params = {
+        "start-date": start.isoformat(),
+        "end-date": end.isoformat(),
+        "time-frame": "Daily",
+        "add-missing-rows": "false",
+    }
+    response = requests.get(url, headers=HEADERS, params=params, timeout=timeout)
+    if response.status_code in (401, 403, 429):
+        raise RuntimeError(f"Investing.com رفض الطلب ({response.status_code}) — قد يكون حظر مؤقت أو تغيير في واجهة المصدر.")
+    response.raise_for_status()
+    payload = response.json()
+    rows = payload.get("data", payload) if isinstance(payload, dict) else payload
+    if isinstance(rows, dict):
+        rows = rows.get("data", rows.get("historical", []))
+    if not isinstance(rows, list):
+        raise RuntimeError("استجابة Investing.com غير متوقعة.")
+    parsed = [normalize_investing_row(x, symbol) for x in rows if isinstance(x, dict)]
+    parsed = [x for x in parsed if x]
+    if not parsed:
+        raise RuntimeError("المصدر لم يرجع شموع OHLCV مكتملة؛ لم يتم إنشاء بيانات بديلة.")
+    return {"bars": parsed, "instrument_id": iid, "raw": payload}
+
+
+def read_id_map(uploaded) -> Dict[str, str]:
+    if uploaded is None:
+        return {}
+    try:
+        df = pd.read_csv(uploaded)
+        lower = {str(c).strip().lower(): c for c in df.columns}
+        sc = next((lower[x] for x in ["symbol", "ticker", "code"] if x in lower), None)
+        ic = next((lower[x] for x in ["instrument_id", "pair_id", "id"] if x in lower), None)
+        if not sc or not ic:
+            return {}
+        return {normalize_symbol(r[sc]): str(r[ic]).strip() for _, r in df.iterrows() if pd.notna(r[sc]) and pd.notna(r[ic])}
+    except Exception:
+        return {}
+
+
+with st.sidebar:
+    st.header("إعدادات الجمع")
+    expected_date = st.date_input("تاريخ الجلسة المطلوب", value=date.today())
+    batch_size = st.slider("عدد الأسهم في كل دفعة", 5, 30, 20, 5)
+    delay = st.slider("الفاصل بين الأسهم (ثانية)", 0.8, 4.0, 1.5, 0.1)
+    st.caption("التحميل على دفعات لتقليل الضغط على Investing.com وذاكرة Streamlit.")
+    st.caption("Investing.com لا يوفّر API عاماً رسمياً؛ الاتصال يعتمد على واجهة البيانات العامة وقد تتغير أو ترفض بعض الطلبات.")
+    st.caption("لا يحتاج البرنامج مفتاح DataCedar أو API Key.")
+
+tab1, tab2, tab3 = st.tabs(["جمع شموع Investing.com", "خريطة أرقام الأدوات", "عن البرنامج"])
+
+with tab1:
+    st.subheader("قائمة الأسهم — 201 رمز")
+    uploaded_symbols = st.file_uploader("ارفع TXT أو CSV لقائمة الرموز (اختياري)", type=["txt", "csv"], key="symbols")
+    pasted = st.text_area("قائمة الرموز", value=DEFAULT_SYMBOLS, height=260)
+    symbols = read_symbols(uploaded_symbols, pasted)
+    st.write(f"عدد الرموز: **{len(symbols)}** | عدد الرموز الفريدة: **{len(set(symbols))}**")
+    st.caption("GLAXO يتم تحويله تلقائياً إلى BIOC على Investing.com.")
+    id_file = st.file_uploader("خريطة Investing IDs اختيارية (CSV: symbol,instrument_id)", type=["csv"], key="idmap")
+    uploaded_id_map = read_id_map(id_file)
+
+    # Keep the work queue and completed results across Streamlit reruns.
+    signature = (tuple(symbols), expected_date.isoformat())
+    if st.session_state.get("collector_signature") != signature:
+        st.session_state["collector_signature"] = signature
+        st.session_state["collector_queue"] = list(symbols)
+        st.session_state["collector_cursor"] = 0
+        st.session_state["collector_results"] = {}
+        st.session_state["collector_errors"] = {}
+        st.session_state["collector_id_map_dict"] = dict(uploaded_id_map)
+
+    # Newly uploaded IDs supplement, but never overwrite, IDs already discovered.
+    st.session_state.setdefault("collector_id_map_dict", {}).update(uploaded_id_map)
+    queue = st.session_state.get("collector_queue", [])
+    cursor = int(st.session_state.get("collector_cursor", 0))
+    results_map = st.session_state.get("collector_results", {})
+    errors_map = st.session_state.get("collector_errors", {})
+    total = len(queue)
+
+    if total:
+        st.progress(min(cursor / total, 1.0), text=f"التقدم: {cursor} من {total} سهم")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("تم تحميلها بنجاح", len(results_map))
+    c2.metric("فشل التحميل", len(errors_map))
+    c3.metric("المتبقي في الدفعة الحالية", max(total - cursor, 0))
+
+    col_a, col_b = st.columns(2)
+    with col_a:
+        next_batch = st.button("تحميل الدفعة التالية", type="primary", disabled=(cursor >= total or not symbols), use_container_width=True)
+    with col_b:
+        retry_failed = st.button("إعادة محاولة الأسهم الفاشلة", disabled=not bool(errors_map), use_container_width=True)
+
+    if retry_failed:
+        failed_symbols = list(errors_map.keys())
+        st.session_state["collector_queue"] = failed_symbols
+        st.session_state["collector_cursor"] = 0
+        st.session_state["collector_errors"] = {}
+        st.rerun()
+
+    if next_batch:
+        batch = queue[cursor:cursor + batch_size]
+        progress = st.progress(0, text="بدء تحميل الدفعة...")
+        status = st.empty()
+        for offset, sym in enumerate(batch, start=1):
+            status.info(f"جاري جلب {sym} — السهم {cursor + offset} من {total}")
+            try:
+                # Resolve once, save the ID immediately, then reuse it on retries/reruns.
+                iid = st.session_state["collector_id_map_dict"].get(sym)
+                if not iid:
+                    iid = resolve_investing_id(sym)
+                    st.session_state["collector_id_map_dict"][sym] = str(iid)
+                response = fetch_investing(sym, iid)
+                bars = response["bars"]
+                newest = max(bars, key=lambda x: x["date"]).copy()
+                newest["source"] = "Investing.com"
+                newest["instrument_id"] = response["instrument_id"]
+                newest["requested_session"] = expected_date.isoformat()
+                newest["session_match"] = newest["date"] == expected_date.isoformat()
+                newest["status"] = "OK" if newest["session_match"] else "DATE_MISMATCH"
+                st.session_state["collector_results"][sym] = newest
+                st.session_state["collector_errors"].pop(sym, None)
             except Exception as exc:
+                st.session_state["collector_errors"][sym] = str(exc)
+            progress.progress(offset / max(len(batch), 1), text=f"اكتملت {offset} من {len(batch)} في الدفعة")
+            if offset < len(batch):
+                time.sleep(delay)
+        st.session_state["collector_cursor"] = cursor + len(batch)
+        status.success(f"انتهت الدفعة: {len(batch)} سهم. تقدر تحمل النتائج أو تكمل الدفعة التالية.")
+        st.rerun()
 
-                result = {
-                    "ticker": ticker,
-                    "status": "failed",
-                    "rows": [],
-                    "error": str(exc)
-                }
+    if cursor >= total and total:
+        st.success("اكتمل المرور على قائمة الأسهم. لو فيه أسهم فشلت، تقدر تعيد محاولتها لوحدها.")
 
-            if result["status"] == "success":
+    # Render all accumulated results after every batch; successful symbols are never re-fetched.
+    result_rows = list(st.session_state.get("collector_results", {}).values())
+    error_rows = [{"symbol": k, "error": v} for k, v in st.session_state.get("collector_errors", {}).items()]
+    df = pd.DataFrame(result_rows)
+    errs = pd.DataFrame(error_rows)
+    if not df.empty:
+        df = df.sort_values("symbol").reset_index(drop=True)
+        matches = int(df["session_match"].fillna(False).sum())
+        m1, m2, m3 = st.columns(3)
+        m1.metric("شموع مطابقة للتاريخ", f"{matches} / {len(df)}")
+        m2.metric("إجمالي الشموع المحملة", len(df))
+        m3.metric("فشل التحميل", len(errs))
+        st.dataframe(df, use_container_width=True, hide_index=True)
+        st.download_button("تحميل CSV", df.to_csv(index=False).encode("utf-8-sig"), f"egx_investing_candles_{expected_date}.csv", "text/csv")
+        st.download_button("تحميل JSON", df.to_json(orient="records", force_ascii=False, indent=2).encode("utf-8"), f"egx_investing_candles_{expected_date}.json", "application/json")
+        xbuf = io.BytesIO()
+        with pd.ExcelWriter(xbuf, engine="openpyxl") as writer:
+            df.to_excel(writer, index=False, sheet_name="Daily Candles")
+            if not errs.empty:
+                errs.to_excel(writer, index=False, sheet_name="Errors")
+            pd.DataFrame([{"symbol": k, "instrument_id": v} for k, v in st.session_state.get("collector_id_map_dict", {}).items()]).to_excel(writer, index=False, sheet_name="Investing IDs")
+        st.download_button("تحميل Excel", xbuf.getvalue(), f"egx_investing_candles_{expected_date}.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        bad = df[~df["session_match"].fillna(False)]
+        if not bad.empty:
+            st.warning("بعض الأسهم لم تُرجع شمعة بتاريخ الجلسة المطلوبة. تم عرض أحدث شمعة منشورة مع DATE_MISMATCH، وليس اعتبارها شمعة اليوم.")
+    if not errs.empty:
+        st.error(f"فشل تحميل {len(errs)} سهم")
+        st.dataframe(errs, use_container_width=True, hide_index=True)
+        st.download_button("تحميل تقرير الأخطاء", errs.to_csv(index=False).encode("utf-8-sig"), "egx_investing_errors.csv", "text/csv")
 
-                save_candles(
-                    result["rows"]
-                )
+with tab2:
+    st.subheader("خريطة أرقام الأدوات على Investing.com")
+    st.write("أرقام الأدوات instrument_id ليست هي رموز EGX. البرنامج يحاول اكتشاف الرقم تلقائياً من صفحة البحث، ويصدر الأرقام التي نجح في اكتشافها لتسهيل إعادة استخدامها.")
+    known = [{"symbol": k, "instrument_id": v} for k, v in st.session_state.get("collector_id_map_dict", {}).items()]
+    if known:
+        id_df = pd.DataFrame(known).drop_duplicates(subset=["symbol"])
+        st.dataframe(id_df, use_container_width=True, hide_index=True)
+        st.download_button("تحميل خريطة IDs CSV", id_df.to_csv(index=False).encode("utf-8-sig"), "investing_instrument_ids.csv", "text/csv")
+    else:
+        st.info("بعد أول تشغيل ناجح، هتظهر هنا أرقام الأدوات اللي اتعرفت تلقائياً.")
 
-                success_count += 1
+with tab3:
+    st.markdown("""
+    **وظيفة البرنامج**
+    - أداة مستقلة لا تعدّل مشروع EGX AI PRO MAX الرئيسي.
+    - تستخدم Investing.com كمصدر أساسي للشموع اليومية.
+    - قائمة افتراضية ثابتة تضم 201 رمز فريد من قائمتك المحفوظة.
+    - جلاكسو GLAXO يتحول إلى BIOC وفق رمز Investing.com.
+    - تتحقق من OHLCV وتاريخ الشمعة، وتعرض DATE_MISMATCH عند اختلاف التاريخ.
+    - لا تملأ أي قيمة ناقصة ولا تنشئ شمعة غير موجودة.
+    - التحميل على دفعات قابلة للاستكمال، مع حفظ نتائج الجلسة داخل Streamlit.
+    - عدم إعادة تحميل الأسهم الناجحة عند الضغط على "الدفعة التالية".
+    - إعادة محاولة الأسهم الفاشلة فقط.
+    - تصدير CSV وExcel وJSON وتقرير الأخطاء وخريطة أرقام الأدوات.
 
-                progress[ticker] = {
+    **تنبيه تقني**
+    Investing.com لا يعلن عن API عام رسمي؛ الكود يستخدم واجهة البيانات العامة وصفحات البحث. ممكن يحصل تغيير أو حظر مؤقت، وممكن بعض الرموز تحتاج خريطة instrument_id يدوية. لذلك لازم اختبار الاتصال الفعلي قبل الاعتماد التشغيلي الكامل على كل الـ201 سهم.
+    """)
 
-                    "status": "success",
-
-                    "rows": len(result["rows"]),
-
-                    "last_date": max(
-                        x["Date"]
-                        for x in result["rows"]
-                    ),
-
-                    "updated_at": datetime.now().isoformat()
-
-                }
-
-                log.info(
-                    "SUCCESS %s | %d candles | Last: %s",
-                    ticker,
-                    len(result["rows"]),
-                    progress[ticker]["last_date"]
-                )
-
-            else:
-
-                failures.append({
-
-                    "Ticker": ticker,
-
-                    "Error": result["error"]
-
-                })
-
-                progress[ticker] = {
-
-                    "status": "failed",
-
-                    "error": result["error"],
-
-                    "updated_at": datetime.now().isoformat()
-
-                }
-
-                log.error(
-                    "FAILED %s | %s",
-                    ticker,
-                    result["error"]
-                )
-
-            save_progress(progress)
-
-    export_latest()
-
-    pd.DataFrame(
-        failures,
-        columns=["Ticker", "Error"]
-    ).to_csv(
-        FAILED_FILE,
-        index=False,
-        encoding="utf-8-sig"
-    )
-
-    log.info("=" * 55)
-
-    log.info(
-        "FINISHED | SUCCESS: %d | FAILED: %d",
-        success_count,
-        len(failures)
-    )
-
-    log.info(
-        "ALL DATA: %s",
-        ALL_FILE
-    )
-
-    log.info(
-        "LATEST: %s",
-        LATEST_FILE
-    )
-
-    log.info(
-        "FAILED: %s",
-        FAILED_FILE
-    )
-
-    log.info("=" * 55)
-
-
-# =====================================================
-# 15. START
-# =====================================================
-
-if __name__ == "__main__":
-
-    main()
+st.divider()
+st.caption("EGX DAILY CANDLE COLLECTOR — Investing.com / 201 EGX Symbols")
