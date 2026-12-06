@@ -105,17 +105,14 @@ DOMT
 ISMA
 UEGC
 FERC
-FAITA
 MAAL
 GGCC
-NDRL
 EFIC
 RTVC
 RUBX
 PRMH
 UNIP
 ICLE
-MEGM
 EASB
 APSW
 MOED
@@ -149,7 +146,6 @@ MMAT
 NEDA
 EPPK
 GMCI
-GPPL
 ADPC
 OBRI
 RREI
@@ -223,7 +219,7 @@ AMPI
 COPR
 OCPH"""
 
-ALIASES = {"GLAXO": "BIOC"}
+ALIASES = {"BIOC"}
 BASE = "https://www.investing.com"
 API_BASE = "https://api.investing.com/api/financialdata/historical/"
 HEADERS = {
